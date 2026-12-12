@@ -299,12 +299,297 @@ function scoreCandidate(
   if (age < 3_000) score += 4; // young coins still have room to run
 
   const capSol = Number(state.maxBuyLamports(info.mint)) / SOL;
+  const ticket = ticketForScore(score, urgency, capSol);
+  if (ticket < 0.015) return null; // must clear the 0.01 SOL round-trip floor
+  return { mint: info.mint, score, ticketSol: ticket };
+}
+
+/** Ticket size for a scored candidate, clamped to 95% of the order cap. */
+function ticketForScore(score: number, urgency: number, capSol: number): number {
   let ticket = urgency > 0 ? P.guardrailTicketSol : P.baseTicketSol;
   if (score >= 95) ticket = P.strongTicketSol;
   else if (score >= 75) ticket = Math.max(ticket, 0.1);
-  ticket = Math.min(ticket, capSol * 0.95);
-  if (ticket < 0.015) return null; // must clear the 0.01 SOL round-trip floor
-  return { mint: info.mint, score, ticketSol: ticket };
+  return Math.min(ticket, capSol * 0.95);
+}
+
+/** Minimum entry score: relaxed while banking the guardrail, strict after. */
+function minScoreFor(urgency: number, roundTrippedCount: number): number {
+  return urgency > 0 ? 60 : roundTrippedCount >= P.guardrailTarget ? 105 : 75;
+}
+
+/** Tranche-add size: 70% of the entry ticket, capped by order cap and cost cap. */
+function addAmountSol(ticketSol: number, capSol: number, costSol: number): number {
+  return Math.min(ticketSol * 0.7, capSol * 0.95, P.maxPositionCostSol - costSol);
+}
+
+interface ExitInputs {
+  ratio: number; // sell value / cost, fees included
+  peakRatio: number | null; // null when there is no position meta
+  heldSlots: number;
+  flow: Flow | null;
+  creatorSoldSol: number | null; // null when the mint is unknown
+  entryRealReserve: number | null; // null unless meta and mint are both known
+  realReserveNow: number;
+}
+
+/** Mechanical exit predicate: stop, target, trail, time, flow, creator, drain. */
+function shouldExit(x: ExitInputs): boolean {
+  if (x.ratio - 1 <= P.stopLoss) return true;
+  if (x.ratio - 1 >= P.takeProfit) return true;
+  if (
+    x.peakRatio !== null &&
+    x.peakRatio - 1 >= P.trailArm &&
+    x.ratio < x.peakRatio * (1 - P.trailGiveBack)
+  ) {
+    return true;
+  }
+  if (x.heldSlots > P.hardTimeStopSlots) return true;
+  if (x.heldSlots > P.timeStopSlots && x.ratio < 1.05) return true;
+  if (
+    x.heldSlots > 250 &&
+    x.flow &&
+    x.flow.sellers >= 4 &&
+    x.flow.sellSol > x.flow.buySol * 1.6 &&
+    x.flow.sellSol > 0.8
+  ) {
+    return true; // flow fade: sellers have taken over
+  }
+  if (x.creatorSoldSol !== null && x.creatorSoldSol > 3 && x.heldSlots > 100) return true;
+  if (
+    x.entryRealReserve !== null &&
+    x.entryRealReserve > 0 &&
+    x.realReserveNow < x.entryRealReserve * 0.7 &&
+    x.ratio < 1.1
+  ) {
+    return true; // reserve draining away under us
+  }
+  return false;
+}
+
+/**
+ * Deterministic self-checks for `node main.ts --verify`: exercises the pure
+ * strategy helpers (sizing caps, fee accounting, exit predicates, guardrail
+ * pacing, candidate scoring) on synthetic inputs. Never runs in grading —
+ * the harness invokes the bot with no arguments — and touches no state that
+ * survives the process, since verify mode exits before runBot starts.
+ * Returns a process exit code: 0 when every check passes, 1 otherwise.
+ */
+function runVerify(): number {
+  let passed = 0;
+  const failures: string[] = [];
+  const check = (name: string, ok: boolean): void => {
+    if (ok) passed++;
+    else failures.push(name);
+  };
+  const approx = (name: string, actual: number, expected: number): void =>
+    check(`${name} (got ${actual}, want ${expected})`, Math.abs(actual - expected) < 1e-9);
+
+  const makeInfo = (over: Partial<MintInfo>): MintInfo => ({
+    mint: 'VerifyMint1111111111111111111111111111111',
+    createdSlot: 5_000,
+    creator: 'creator',
+    firstPrice: 1,
+    peakPrice: 2.2,
+    peakSlot: 9_900,
+    lastPrice: 2,
+    lastSlot: 10_000,
+    trades: [],
+    prices: [
+      { slot: 8_000, price: 1 },
+      { slot: 10_000, price: 2 },
+    ],
+    entries: 0,
+    cooldownUntil: 0,
+    creatorSoldSol: 0,
+    lastBigSellSlot: -1_000_000,
+    ...over,
+  });
+  const mockState = (realReserveSol: number, capLamports: bigint): BotState =>
+    ({
+      curves: new Map([
+        [
+          'VerifyMint1111111111111111111111111111111',
+          {
+            complete: false,
+            real_quote_reserves: BigInt(Math.round(realReserveSol * SOL)),
+            virtual_quote_reserves: 50_000_000_000n,
+            virtual_token_reserves: 1_000_000_000_000n,
+          },
+        ],
+      ]),
+      hello: { fees: { protocol_bps_fallback: 100, creator_bps_fallback: 25 } },
+      maxBuyLamports: () => capLamports,
+      txFeeLamports: () => 5_000n,
+    }) as unknown as BotState;
+
+  // priceOf: plain reserve ratio, empty curve guarded.
+  approx('priceOf ratio', priceOf(2_000_000_000n, 1_000_000n), 2_000);
+  check('priceOf zero tokens', priceOf(2_000_000_000n, 0n) === 0);
+
+  // flowSince: window boundary inclusive, distinct users, older trades cut.
+  const flowInfo = makeInfo({
+    trades: [
+      { slot: 9_600, buy: true, sol: 9, user: 'old' },
+      { slot: 9_700, buy: true, sol: 0.5, user: 'a' },
+      { slot: 9_800, buy: true, sol: 0.5, user: 'a' },
+      { slot: 9_900, buy: true, sol: 1, user: 'b' },
+      { slot: 9_950, buy: false, sol: 0.4, user: 'c' },
+    ],
+  });
+  const flow = flowSince(flowInfo, 10_000, 300);
+  check('flowSince distinct buyers', flow.buyers === 2);
+  check('flowSince sellers', flow.sellers === 1);
+  approx('flowSince buySol', flow.buySol, 2);
+  approx('flowSince sellSol', flow.sellSol, 0.4);
+
+  // priceAgo: last price at/before the lookback, else first-seen fallback.
+  const priceInfo = makeInfo({
+    firstPrice: 0.8,
+    prices: [
+      { slot: 8_000, price: 1 },
+      { slot: 8_500, price: 1.5 },
+      { slot: 10_000, price: 2 },
+    ],
+  });
+  approx('priceAgo lookback', priceAgo(priceInfo, 10_000, 1_500), 1.5);
+  approx('priceAgo fallback', priceAgo(priceInfo, 10_000, 5_000), 0.8);
+
+  // Ticket sizing: guardrail/base/strong tiers and the 95%-of-cap clamp.
+  approx('ticket base', ticketForScore(50, 0, 10), P.baseTicketSol);
+  approx('ticket guardrail', ticketForScore(50, 1, 10), P.guardrailTicketSol);
+  approx('ticket mid score', ticketForScore(80, 0, 10), 0.1);
+  approx('ticket strong', ticketForScore(100, 0, 10), P.strongTicketSol);
+  approx('ticket cap clamp', ticketForScore(100, 0, 0.1), 0.095);
+  check('ticket dust below floor', ticketForScore(50, 0, 0.01) < 0.015);
+
+  // Tranche adds: 70% of ticket, order-cap clamp, position-cost clamp.
+  approx('add 70% of ticket', addAmountSol(0.1, 10, 0.05), 0.07);
+  approx('add cap clamp', addAmountSol(0.18, 0.1, 0), 0.095);
+  approx('add cost clamp', addAmountSol(0.18, 10, 0.25), 0.05);
+
+  // Entry score bar by guardrail phase.
+  check('minScore guardrail', minScoreFor(1, 0) === 60);
+  check('minScore normal', minScoreFor(0, 0) === 75);
+  check('minScore banked', minScoreFor(0, P.guardrailTarget) === 105);
+
+  // Fee accounting: curve gross, minus 125 bps combined fee, minus tx fee.
+  const feeState = mockState(20, 200_000_000n);
+  const mint = 'VerifyMint1111111111111111111111111111111';
+  const gross = (10_000_000_000 * 50_000_000_000) / 1_010_000_000_000 / SOL;
+  approx(
+    'sellValueSol fees out',
+    sellValueSol(feeState, mint, 10_000_000_000n),
+    gross * (1 - 125 / 10_000) - 5_000 / SOL,
+  );
+  check('sellValueSol zero tokens', sellValueSol(feeState, mint, 0n) === 0);
+  check('sellValueSol unknown mint', sellValueSol(feeState, 'nope', 10n) === 0);
+
+  // Exit predicates, each isolated against a healthy-hold baseline.
+  const healthy: ExitInputs = {
+    ratio: 1.02,
+    peakRatio: 1.05,
+    heldSlots: 100,
+    flow: null,
+    creatorSoldSol: 0,
+    entryRealReserve: 20,
+    realReserveNow: 19,
+  };
+  check('exit healthy hold', !shouldExit(healthy));
+  check('exit stop-loss', shouldExit({ ...healthy, ratio: 0.89 }));
+  check('exit take-profit', shouldExit({ ...healthy, ratio: 1.25 }));
+  check('exit trailing stop', shouldExit({ ...healthy, ratio: 1.04, peakRatio: 1.2 }));
+  check('exit trail not triggered', !shouldExit({ ...healthy, ratio: 1.06, peakRatio: 1.2 }));
+  check('exit time stop', shouldExit({ ...healthy, ratio: 1.04, heldSlots: 2_801 }));
+  check('exit time stop progressing', !shouldExit({ ...healthy, ratio: 1.06, heldSlots: 2_801 }));
+  check('exit hard time stop', shouldExit({ ...healthy, ratio: 1.06, heldSlots: 11_001 }));
+  const fade: Flow = { buyers: 2, sellers: 4, buySol: 0.5, sellSol: 1 };
+  check('exit flow fade', shouldExit({ ...healthy, heldSlots: 300, flow: fade }));
+  check('exit flow fade too early', !shouldExit({ ...healthy, heldSlots: 250, flow: fade }));
+  check('exit creator dump', shouldExit({ ...healthy, heldSlots: 101, creatorSoldSol: 3.5 }));
+  check('exit creator dump too early', !shouldExit({ ...healthy, creatorSoldSol: 3.5 }));
+  check(
+    'exit reserve drain',
+    shouldExit({ ...healthy, ratio: 1.05, peakRatio: null, realReserveNow: 13 }),
+  );
+  check(
+    'exit drain but in profit',
+    !shouldExit({ ...healthy, ratio: 1.15, peakRatio: null, realReserveNow: 13 }),
+  );
+
+  // Guardrail pacing: wanted round trips ramp with elapsed slots, open
+  // positions count toward the target, and a banked guardrail needs none.
+  firstSlot = 1_000;
+  boughtFilled.clear();
+  roundTripped.clear();
+  check('guardrail urgency at start', guardrailUrgency(1_000) === 3);
+  check('guardrail urgency ramps', guardrailUrgency(15_000) === 13);
+  check('guardrail urgency capped', guardrailUrgency(1_000_000) === P.guardrailTarget);
+  boughtFilled.add('open-a');
+  boughtFilled.add('open-b');
+  check('guardrail open positions count', guardrailUrgency(15_000) === 11);
+  boughtFilled.clear();
+  for (let i = 0; i < P.guardrailTarget; i++) roundTripped.add(`done-${i}`);
+  check('guardrail banked', guardrailUrgency(15_000) === 0);
+  roundTripped.clear();
+  firstSlot = -1;
+
+  // Candidate scoring end to end on a synthetic dip-in-uptrend setup:
+  // 10 buyers x 0.3 SOL vs one 0.1 SOL sell, price 2x trend, dip to 0.91
+  // of peak, 20 SOL reserve -> score 85.4, ticket lifted to 0.1 SOL.
+  const trades: TradeMark[] = [];
+  for (let i = 0; i < 10; i++) {
+    trades.push({ slot: 9_800 + i, buy: true, sol: 0.3, user: `buyer-${i}` });
+  }
+  trades.push({ slot: 9_900, buy: false, sol: 0.1, user: 'seller' });
+  const candidate = makeInfo({ trades });
+  const scored = scoreCandidate(mockState(20, 200_000_000n), candidate, 10_000, 0);
+  check('candidate accepted', scored !== null);
+  if (scored) {
+    approx('candidate score', scored.score, 85.4);
+    approx('candidate ticket', scored.ticketSol, 0.1);
+  }
+  const state20 = mockState(20, 200_000_000n);
+  check(
+    'candidate creator exiting rejected',
+    scoreCandidate(state20, makeInfo({ trades, creatorSoldSol: 2.5 }), 10_000, 0) === null,
+  );
+  check(
+    'candidate cooldown rejected',
+    scoreCandidate(state20, makeInfo({ trades, cooldownUntil: 10_001 }), 10_000, 0) === null,
+  );
+  check(
+    'candidate max entries rejected',
+    scoreCandidate(state20, makeInfo({ trades, entries: P.maxEntriesPerMint }), 10_000, 0) ===
+      null,
+  );
+  check(
+    'candidate recent dump rejected',
+    scoreCandidate(state20, makeInfo({ trades, lastBigSellSlot: 9_970 }), 10_000, 0) === null,
+  );
+  check(
+    'candidate collapsed dip rejected',
+    scoreCandidate(state20, makeInfo({ trades, peakPrice: 4 }), 10_000, 0) === null,
+  );
+  check(
+    'candidate thin reserve rejected',
+    scoreCandidate(mockState(1, 200_000_000n), candidate, 10_000, 0) === null,
+  );
+
+  // Tunable invariants the strategy silently relies on.
+  check('P dip band ordered', P.dipMin < P.dipMax && P.dipMax < 1);
+  check('P stop below target', P.stopLoss < 0 && P.takeProfit > P.trailArm);
+  check('P ticket tiers ordered', P.guardrailTicketSol < P.baseTicketSol);
+  check('P strong within cost cap', P.strongTicketSol <= P.maxPositionCostSol);
+  check('P guardrail above floor', P.guardrailTarget > 20);
+  check('P slippage sane', P.buySlippageBps > 0 && P.buySlippageBps < P.sellSlippageBps);
+
+  for (const f of failures) console.error(`verify FAIL: ${f}`);
+  console.log(`verify: ${passed}/${passed + failures.length} checks passed`);
+  return failures.length === 0 ? 0 : 1;
+}
+
+if (process.argv.includes('--verify')) {
+  process.exit(runVerify());
 }
 
 await runBot({
@@ -331,28 +616,16 @@ await runBot({
       const heldSlots = m ? slot - m.entrySlot : 0;
       const flow = info ? flowSince(info, slot, 300) : null;
 
-      let exit = false;
-      if (ratio - 1 <= P.stopLoss) exit = true;
-      else if (ratio - 1 >= P.takeProfit) exit = true;
-      else if (m && m.peakRatio - 1 >= P.trailArm && ratio < m.peakRatio * (1 - P.trailGiveBack)) exit = true;
-      else if (heldSlots > P.hardTimeStopSlots) exit = true;
-      else if (heldSlots > P.timeStopSlots && ratio < 1.05) exit = true;
-      else if (
-        heldSlots > 250 &&
-        flow &&
-        flow.sellers >= 4 &&
-        flow.sellSol > flow.buySol * 1.6 &&
-        flow.sellSol > 0.8
-      ) {
-        exit = true; // flow fade: sellers have taken over
-      } else if (info && info.creatorSoldSol > 3 && heldSlots > 100) exit = true;
-      else if (m && info) {
-        const curve = state.curves.get(mint);
-        const realNow = curve ? Number(curve.real_quote_reserves) / SOL : 0;
-        if (m.entryRealReserve > 0 && realNow < m.entryRealReserve * 0.7 && ratio < 1.1) {
-          exit = true; // reserve draining away under us
-        }
-      }
+      const curveNow = state.curves.get(mint);
+      const exit = shouldExit({
+        ratio,
+        peakRatio: m ? m.peakRatio : null,
+        heldSlots,
+        flow,
+        creatorSoldSol: info ? info.creatorSoldSol : null,
+        entryRealReserve: m && info ? m.entryRealReserve : null,
+        realReserveNow: curveNow ? Number(curveNow.real_quote_reserves) / SOL : 0,
+      });
 
       if (exit) {
         orders.push({
@@ -380,7 +653,7 @@ await runBot({
         orders.length < maxOrders
       ) {
         const capSol = Number(state.maxBuyLamports(mint)) / SOL;
-        const add = Math.min(m.ticketSol * 0.7, capSol * 0.95, P.maxPositionCostSol - costSol);
+        const add = addAmountSol(m.ticketSol, capSol, costSol);
         if (add >= 0.015 && Number(state.freeCashLamports()) / SOL > add + 0.01) {
           orders.push({
             side: 'buy',
@@ -408,7 +681,7 @@ await runBot({
       // Deterministic order: score desc, then mint string.
       candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
       // After the guardrail is banked, demand a genuinely strong setup.
-      const minScore = urgency > 0 ? 60 : roundTripped.size >= P.guardrailTarget ? 105 : 75;
+      const minScore = minScoreFor(urgency, roundTripped.size);
       let freeCash = Number(state.freeCashLamports()) / SOL;
       let taken = 0;
       for (const c of candidates) {
